@@ -60,6 +60,8 @@ public class GalleryDownloadWorkerTest {
         assertTrue(!GalleryDownloadWorker.isValidRelPath("HiPaGo/../0001.webp"));
         assertTrue(!GalleryDownloadWorker.isValidRelPath("HiPaGo//0001.webp"));
         assertTrue(!GalleryDownloadWorker.isValidRelPath("HiPaGo\\123\\0001.webp"));
+        assertTrue(!GalleryDownloadWorker.isValidRelPath("HiPaGo/\n123/0001.webp"));
+        assertTrue(!GalleryDownloadWorker.isValidRelPath("HiPaGo/\u007f123/0001.webp"));
     }
 
     @Test
@@ -98,6 +100,15 @@ public class GalleryDownloadWorkerTest {
         assertEquals("webp", exts[0]);
         assertEquals("avif", exts[1]);
         assertEquals(null, exts[2]);
+
+        String[] sanitized = new String[2];
+        int sanitizedCount = GalleryDownloadWorker.decodeManifestExts(
+                "[\"../bad\",\"png\"]".getBytes(StandardCharsets.UTF_8),
+                sanitized
+        );
+        assertEquals(2, sanitizedCount);
+        assertEquals("webp", sanitized[0]);
+        assertEquals("png", sanitized[1]);
     }
 
     @Test

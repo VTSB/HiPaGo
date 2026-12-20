@@ -1,6 +1,7 @@
 package com.hipago.app;
 
 import android.os.Bundle;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 
 import androidx.activity.OnBackPressedCallback;
@@ -17,8 +18,25 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DownloadWorkerPlugin.class);
         registerPlugin(SecureScreenPlugin.class);
         super.onCreate(savedInstanceState);
+        hardenWebViewSettings();
         installBackButtonHandler();
         installBypassInterceptor();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void hardenWebViewSettings() {
+        if (bridge == null || bridge.getWebView() == null) {
+            return;
+        }
+        WebSettings settings = bridge.getWebView().getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setGeolocationEnabled(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
     }
 
     /**

@@ -15,6 +15,8 @@ const MIN_TTL: Duration = Duration::from_secs(60);
 const MAX_TTL: Duration = Duration::from_secs(3600);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DOH_QUERIES: usize = 2;
+const MAX_DOH_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_DNS_RDATA_BYTES: usize = 65_535;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -71,6 +73,7 @@ impl DohResolver {
         let client = rquest::Client::builder()
             .timeout(QUERY_TIMEOUT)
             .connect_timeout(QUERY_TIMEOUT)
+            .redirect(rquest::redirect::Policy::none())
             .no_proxy()
             .build()
             .expect("Failed to build DoH HTTP client");
@@ -99,6 +102,11 @@ impl DohResolver {
     /// Uses caching with TTL and in-flight deduplication.
     pub async fn resolve_all(&self, hostname: &str) -> Result<Vec<String>, BypassError> {
         let hostname = normalize_hostname(hostname);
+        if !crate::is_valid_dns_hostname(&hostname) {
+            return Err(BypassError::DohError(
+                "Invalid hostname for DoH lookup".into(),
+            ));
+        }
 
         // Check cache
         {
@@ -170,6 +178,11 @@ impl DohResolver {
     /// Callers that stay on `rquest` only get ECH GREASE.
     pub async fn resolve_ech_config(&self, hostname: &str) -> Result<Option<Vec<u8>>, BypassError> {
         let hostname = normalize_hostname(hostname);
+        if !crate::is_valid_dns_hostname(&hostname) {
+            return Err(BypassError::DohError(
+                "Invalid hostname for DoH lookup".into(),
+            ));
+        }
 
         {
             let cache = self.ech_cache.lock().await;
@@ -294,10 +307,7 @@ impl DohResolver {
             )));
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| BypassError::DohError(format!("Failed to read DoH response: {e}")))?;
+        let body = read_bounded_text(resp, MAX_DOH_RESPONSE_BYTES).await?;
 
         let data: DohResponse = serde_json::from_str(&body)
             .map_err(|e| BypassError::DohError(format!("Failed to parse DoH response: {e}")))?;
@@ -316,10 +326,13 @@ impl DohResolver {
         let mut ips = Vec::new();
         let mut ttl_secs = MAX_TTL.as_secs();
         for answer in answers.iter().filter(|answer| answer.record_type == 1) {
-            if !ips.contains(&answer.data) {
-                ips.push(answer.data.clone());
+            if let Ok(ip) = answer.data.parse::<std::net::Ipv4Addr>() {
+                let ip_str = ip.to_string();
+                if !ips.contains(&ip_str) {
+                    ips.push(ip_str);
+                }
+                ttl_secs = ttl_secs.min(answer.ttl);
             }
-            ttl_secs = ttl_secs.min(answer.ttl);
         }
 
         if ips.is_empty() {
@@ -358,9 +371,7 @@ impl DohResolver {
             )));
         }
 
-        let body = resp.text().await.map_err(|e| {
-            BypassError::DohError(format!("Failed to read DoH HTTPS response: {e}"))
-        })?;
+        let body = read_bounded_text(resp, MAX_DOH_RESPONSE_BYTES).await?;
 
         let data: DohResponse = serde_json::from_str(&body).map_err(|e| {
             BypassError::DohError(format!("Failed to parse DoH HTTPS response: {e}"))
@@ -390,8 +401,39 @@ impl DohResolver {
     }
 }
 
-fn normalize_hostname(hostname: &str) -> String {
+pub(crate) fn normalize_hostname(hostname: &str) -> String {
     hostname.trim_end_matches('.').to_ascii_lowercase()
+}
+
+async fn read_bounded_text(
+    mut resp: rquest::Response,
+    max_bytes: usize,
+) -> Result<String, BypassError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(BypassError::DohError(format!(
+            "DoH response exceeded {max_bytes} bytes"
+        )));
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BypassError::DohError(format!("Failed to read DoH response: {e}")))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(BypassError::DohError(format!(
+                "DoH response exceeded {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|e| BypassError::DohError(format!("DoH response was not valid UTF-8: {e}")))
 }
 
 fn parse_ech_config_from_https_rr(data: &str) -> Option<Vec<u8>> {
@@ -417,9 +459,15 @@ fn parse_dns_wire_hex(data: &str) -> Option<Vec<u8>> {
     }
 
     let expected_len = fields.next()?.parse::<usize>().ok()?;
+    if expected_len > MAX_DNS_RDATA_BYTES {
+        return None;
+    }
     let mut wire = Vec::with_capacity(expected_len);
     for field in fields {
         if field.len() % 2 != 0 || !field.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        if wire.len().checked_add(field.len() / 2)? > expected_len {
             return None;
         }
 
@@ -611,5 +659,19 @@ mod tests {
     fn decodes_padded_and_unpadded_ech_config_base64() {
         assert_eq!(decode_ech_config_value("AQIDBA=="), Some(vec![1, 2, 3, 4]));
         assert_eq!(decode_ech_config_value("AQIDBA"), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn rejects_oversized_wire_format_dns_rdata_without_allocating() {
+        assert_eq!(parse_dns_wire_hex("\\# 18446744073709551615 00"), None);
+        assert_eq!(parse_dns_wire_hex("\\# 1 00 01"), None);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_hostnames_before_doh_network_lookup() {
+        let resolver = super::DohResolver::new();
+        assert!(resolver.resolve_all("evil.com&type=TXT").await.is_err());
+        assert!(resolver.resolve_ech_config("evil.com?x=1").await.is_err());
+        assert!(resolver.resolve_all("127.0.0.1").await.is_err());
     }
 }

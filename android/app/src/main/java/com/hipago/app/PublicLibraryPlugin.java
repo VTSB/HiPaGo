@@ -182,10 +182,19 @@ public class PublicLibraryPlugin extends Plugin {
         final String path = call.getString("path");
         final String dataBase64 = call.getString("dataBase64");
         if (dataBase64 == null) { call.reject("dataBase64 is required"); return; }
+        // Base64 expands bytes by 4/3; bound input length before allocating the decoded buffer.
+        if (dataBase64.length() > ((long) SafLibrary.MAX_READ_BYTES * 4L) / 3L + 4L) {
+            call.reject("writeFile payload exceeds maximum size");
+            return;
+        }
         io.execute(() -> {
             try {
                 if (!saf().hasTree()) { call.reject("NO_TREE"); return; }
                 byte[] data = android.util.Base64.decode(dataBase64, android.util.Base64.NO_WRAP);
+                if (data.length > SafLibrary.MAX_READ_BYTES) {
+                    call.reject("writeFile payload exceeds maximum size");
+                    return;
+                }
                 saf().writeBytes(path, data);
                 call.resolve();
             } catch (SecurityException e) {

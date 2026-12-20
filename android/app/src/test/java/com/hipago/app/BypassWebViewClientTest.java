@@ -179,4 +179,79 @@ public class BypassWebViewClientTest {
         assertTrue(out.containsKey("User-Agent"));
         assertTrue(out.containsKey("Accept"));
     }
+
+    @Test
+    public void dropsAuthorizationProxySpoofingAndMalformedHeaders() {
+        Map<String, String> req = new HashMap<>();
+        req.put("Authorization", "Bearer secret");
+        req.put("proxy-authorization", "Basic abc");
+        req.put("Cookie2", "a=1");
+        req.put("CF-Connecting-IP", "1.2.3.4");
+        req.put("True-Client-IP", "1.2.3.4");
+        req.put("X-Client-IP", "1.2.3.4");
+        req.put("X-Originating-IP", "1.2.3.4");
+        req.put("X-Cluster-Client-IP", "1.2.3.4");
+        req.put("Via", "1.1 proxy");
+        req.put("Bad:Name", "val");
+        req.put("Bad Name", "val");
+        req.put("X-CRLF", "ok\r\nInjected: yes");
+        req.put("X-Nul", "a\0b");
+        req.put("X-Ctl", "a\u0007b");
+        req.put("X-High", "a\u0080b");
+        req.put("X-Valid", "ok\tvalue");
+        Map<String, String> out = BypassWebViewClient.buildUpstreamHeaders(req);
+        assertFalse(out.containsKey("Authorization"));
+        assertFalse(out.containsKey("proxy-authorization"));
+        assertFalse(out.containsKey("Cookie2"));
+        assertFalse(out.containsKey("CF-Connecting-IP"));
+        assertFalse(out.containsKey("True-Client-IP"));
+        assertFalse(out.containsKey("X-Client-IP"));
+        assertFalse(out.containsKey("X-Originating-IP"));
+        assertFalse(out.containsKey("X-Cluster-Client-IP"));
+        assertFalse(out.containsKey("Via"));
+        assertFalse(out.containsKey("Bad:Name"));
+        assertFalse(out.containsKey("Bad Name"));
+        assertFalse(out.containsKey("X-CRLF"));
+        assertFalse(out.containsKey("X-Nul"));
+        assertFalse(out.containsKey("X-Ctl"));
+        assertFalse(out.containsKey("X-High"));
+        assertEquals("ok\tvalue", out.get("X-Valid"));
+    }
+
+    @Test
+    public void interceptsOnlyNonMainFrameHttpsApprovedBypassUrls() {
+        assertTrue(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://ltn.gold-usergeneratedcontent.net/gg.js", false));
+        assertTrue(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://tagindex.hitomi.la/global/t/e.json", false));
+        assertTrue(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://hitomi.la/galleries/1.html", false));
+
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://hitomi.la/galleries/1.html", true));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "http://hitomi.la/galleries/1.html", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://hitomi.la:8443/galleries/1.html", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://user@hitomi.la/galleries/1.html", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://evil.hitomi.la/galleries/1.html", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://-bad.gold-usergeneratedcontent.net/gg.js", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(
+                "https://a_b.gold-usergeneratedcontent.net/gg.js", false));
+        assertFalse(BypassWebViewClient.shouldInterceptBypassUrl(null, false));
+    }
+
+    @Test
+    public void sanitizesUpstreamResponseMimeTypes() {
+        assertEquals("image/webp", BypassWebViewClient.sanitizeResponseMime("image/webp; charset=utf-8"));
+        assertEquals("application/json", BypassWebViewClient.sanitizeResponseMime(" Application/JSON "));
+        assertEquals("application/octet-stream", BypassWebViewClient.sanitizeResponseMime(null));
+        assertEquals("application/octet-stream", BypassWebViewClient.sanitizeResponseMime(""));
+        assertEquals("application/octet-stream", BypassWebViewClient.sanitizeResponseMime("image/webp\r\nX-Evil: 1"));
+        assertEquals("application/octet-stream", BypassWebViewClient.sanitizeResponseMime("notamimetype"));
+        assertEquals("application/octet-stream", BypassWebViewClient.sanitizeResponseMime("a/b/c"));
+    }
 }

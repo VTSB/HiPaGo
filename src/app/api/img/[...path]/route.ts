@@ -2,7 +2,10 @@ import { NextRequest } from 'next/server';
 import { parseGgJs } from '@/lib/utils/image-url';
 import type { GgConfig } from '@/lib/utils/types';
 import { bypassFetch } from '@/lib/server/bypass-fetch';
-import { buildProxyUpstreamHeaders } from '@/lib/server/proxy-headers';
+import {
+  applyProxySecurityHeaders,
+  buildProxyUpstreamHeaders,
+} from '@/lib/server/proxy-headers';
 import { resolveTnSubdomain } from './subdomain';
 
 // Node.js runtime required for bypass (net/tls modules). Streaming is preserved
@@ -11,11 +14,19 @@ export const runtime = 'nodejs';
 
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const LTN_BASE = `https://ltn.${CDN_DOMAIN}`;
+const SAFE_IMAGE_CONTENT_TYPES = new Set([
+  'image/avif',
+  'image/webp',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+]);
 
 // Cached gg.js config for thumbnail subdomain resolution (tn → atn/btn)
 let ggConfig: GgConfig | null = null;
 let ggConfigAt = 0;
 const GG_TTL = 30 * 60 * 1000; // 30 minutes
+const MAX_GG_JS_BYTES = 1024 * 1024; // 1 MiB cap for gg.js config script
 
 async function getGgConfig() {
   if (ggConfig && Date.now() - ggConfigAt < GG_TTL) return ggConfig;
@@ -26,7 +37,12 @@ async function getGgConfig() {
         Referer: 'https://hitomi.la/',
       },
       signal: AbortSignal.timeout(10000),
+      maxBytes: MAX_GG_JS_BYTES,
     });
+    if (!resp.ok) {
+      void resp.body?.cancel().catch(() => {});
+      return null;
+    }
     const text = await resp.text();
 
     ggConfig = parseGgJs(text);
@@ -63,6 +79,10 @@ export async function GET(
     }
   }
 
+  if (!/^[a-z0-9]{1,4}$/.test(actualSubdomain)) {
+    return new Response(null, { status: 502 });
+  }
+
   const targetUrl = `https://${actualSubdomain}.${CDN_DOMAIN}/${targetPath}`;
 
   try {
@@ -72,18 +92,24 @@ export async function GET(
     });
 
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       return new Response(null, { status: response.status });
     }
 
     const headers = new Headers();
-    const contentType = response.headers.get('Content-Type');
-    if (contentType) headers.set('Content-Type', contentType);
+    const rawContentType = response.headers.get('Content-Type');
+    const mediaType = rawContentType ? rawContentType.split(';', 1)[0].trim().toLowerCase() : '';
+    headers.set(
+      'Content-Type',
+      SAFE_IMAGE_CONTENT_TYPES.has(mediaType) ? mediaType : 'application/octet-stream',
+    );
 
     const contentLength = response.headers.get('Content-Length');
     if (contentLength) headers.set('Content-Length', contentLength);
 
     headers.set('Access-Control-Allow-Origin', '*');
     headers.set('Cache-Control', 'public, max-age=86400');
+    applyProxySecurityHeaders(headers);
 
     // Stream the upstream body directly to the client.
     // bypassFetch returns a Response with a true streaming ReadableStream body.

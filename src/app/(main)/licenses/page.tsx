@@ -31,6 +31,16 @@ function filterEntries(entries: Entry[], query: string): Entry[] {
   );
 }
 
+function safeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function GroupSection({
   heading,
   entries,
@@ -56,27 +66,30 @@ function GroupSection({
         </p>
       ) : (
         <ul className="divide-y divide-zinc-200 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900">
-          {filtered.map((e) => (
-            <li key={`${e.name}@${e.version}`} className="flex items-baseline justify-between gap-4 px-4 py-2.5">
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                  {e.name}
-                  <span className="ml-2 font-mono text-xs font-normal text-zinc-400 dark:text-zinc-500">v{e.version}</span>
-                </p>
-                <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">{e.license}</p>
-              </div>
-              {e.repository && (
-                <a
-                  href={e.repository}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="shrink-0 text-xs text-blue-600 hover:underline dark:text-blue-400"
-                >
-                  {t('licenses.viewRepo')} ↗
-                </a>
-              )}
-            </li>
-          ))}
+          {filtered.map((e) => {
+            const safeRepoHref = safeHttpUrl(e.repository);
+            return (
+              <li key={`${e.name}@${e.version}`} className="flex items-baseline justify-between gap-4 px-4 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                    {e.name}
+                    <span className="ml-2 font-mono text-xs font-normal text-zinc-400 dark:text-zinc-500">v{e.version}</span>
+                  </p>
+                  <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">{e.license}</p>
+                </div>
+                {safeRepoHref && (
+                  <a
+                    href={safeRepoHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 text-xs text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    {t('licenses.viewRepo')} ↗
+                  </a>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

@@ -18,16 +18,41 @@ runs:
       if: runner.os == 'macOS'
       shell: bash
       run: |
+        set -euo pipefail
         # Install only when absent — macOS runners preinstall cmake, and a
         # plain `brew install` on an existing formula emits an annotation.
         for pkg in llvm cmake; do
           brew list "$pkg" &>/dev/null || brew install "$pkg"
         done
-        echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+        llvm_lib="$(brew --prefix llvm)/lib"
+        if [[ -z "$llvm_lib" || ! -d "$llvm_lib" || "$llvm_lib" == *$'\n'* || "$llvm_lib" == *$'\r'* ]]; then
+          echo "::error::Invalid LIBCLANG_PATH resolved from Homebrew LLVM" >&2
+          exit 1
+        fi
+        printf 'LIBCLANG_PATH=%s\n' "$llvm_lib" >> "$GITHUB_ENV"
 
     - name: Install LLVM + cmake (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
+        $ErrorActionPreference = 'Stop'
         choco install llvm cmake --yes
-        echo "LIBCLANG_PATH=C:\Program Files\LLVM\lib" >> $env:GITHUB_ENV
+        if ($LASTEXITCODE -ne 0) {
+          throw "choco install failed with exit code $LASTEXITCODE"
+        }
+        $llvmRoot = 'C:\Program Files\LLVM'
+        $llvmLib = Join-Path $llvmRoot 'lib'
+        $llvmBin = Join-Path $llvmRoot 'bin'
+        if (-not (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe') -PathType Leaf)) {
+          throw "clang.exe was not installed under $llvmBin"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $llvmBin 'libclang.dll') -PathType Leaf)) {
+          throw "libclang.dll was not installed under $llvmBin"
+        }
+        if (-not (Test-Path -LiteralPath $llvmLib -PathType Container)) {
+          throw "LLVM lib directory was not installed at $llvmLib"
+        }
+        if ($llvmLib -match '[\r\n]') {
+          throw 'Resolved LLVM lib path contains an unexpected newline character.'
+        }
+        "LIBCLANG_PATH=$llvmLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

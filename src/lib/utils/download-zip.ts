@@ -48,6 +48,13 @@ export class DownloadPausedError extends Error {
   }
 }
 
+const SAFE_FALLBACK_EXTENSION = /^[a-z0-9]{1,16}$/;
+
+function safeFallbackExtension(name: string): string {
+  const candidate = name.split('.').pop()?.toLowerCase() ?? '';
+  return SAFE_FALLBACK_EXTENSION.test(candidate) ? candidate : 'jpg';
+}
+
 /** Derive the actual file extension from the HTTP response content-type and file metadata. */
 function deriveExt(res: Response, file: GalleryFile): string {
   const ct = res.headers.get('content-type') || '';
@@ -56,7 +63,7 @@ function deriveExt(res: Response, file: GalleryFile): string {
   if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
   if (ct.includes('gif')) return 'gif';
   if (ct.includes('webp')) return 'webp';
-  if (!file.haswebp) return file.name.split('.').pop() || 'jpg';
+  if (!file.haswebp) return safeFallbackExtension(file.name);
   return 'webp';
 }
 
@@ -600,7 +607,7 @@ export async function downloadGalleryAsZip(
     else if (ct.includes('png')) ext = 'png';
     else if (ct.includes('jpeg') || ct.includes('jpg')) ext = 'jpg';
     else if (ct.includes('gif')) ext = 'gif';
-    else if (!file.haswebp) ext = file.name.split('.').pop() || 'jpg';
+    else if (!file.haswebp) ext = safeFallbackExtension(file.name);
     const name = `${padIndex(i + 1, total)}.${ext}`;
     entries[name] = new Uint8Array(buf);
 

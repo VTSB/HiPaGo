@@ -1408,4 +1408,30 @@ describe('exportGalleryZip', () => {
     expect(zipSync).not.toHaveBeenCalled();
     expect(anchorEl.click).not.toHaveBeenCalled();
   });
+
+  it('sanitizes unsafe fallback file extensions from untrusted gallery metadata in library and zip downloads', async () => {
+    vi.mocked(createDownloadStore).mockResolvedValue(memStore);
+    const maliciousFile: GalleryFile = {
+      width: 800,
+      height: 600,
+      name: 'page.jpg/../../evil',
+      hash: 'abc1234567890abcdef1234567890abcdef12345678901234567890abcdef1234',
+      haswebp: 0,
+      hasavif: 0,
+      hasavifsmalltn: 0,
+    };
+    vi.mocked(apiClient.fetchUrl).mockImplementation(async () =>
+      makeFetchResponse('application/octet-stream'),
+    );
+
+    await downloadGalleryToLibrary(901, 'Untrusted Ext', '', [maliciousFile], makeGgConfig(), {});
+    const storedPages = await getDownloadedGalleryPages(901);
+    expect(storedPages).toEqual([{ index: 0, ext: 'jpg' }]);
+
+    await downloadGalleryAsZip(901, 'Untrusted Ext', [maliciousFile], makeGgConfig());
+    expect(vi.mocked(zipSync)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ '1.jpg': expect.any(Uint8Array) }),
+      expect.any(Object),
+    );
+  });
 });

@@ -1,5 +1,6 @@
 package com.hipago.app;
 
+import android.net.Uri;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -8,6 +9,8 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebViewClient;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,8 +45,8 @@ public class BypassWebViewClient extends BridgeWebViewClient {
         if (request == null) {
             return super.shouldInterceptRequest(view, request);
         }
-        String host = request.getUrl() != null ? request.getUrl().getHost() : null;
-        if (host == null || !isBypassHost(host)) {
+        Uri url = request.getUrl();
+        if (url == null || !shouldInterceptBypassUrl(url.toString(), request.isForMainFrame())) {
             return super.shouldInterceptRequest(view, request);
         }
 
@@ -67,12 +70,13 @@ public class BypassWebViewClient extends BridgeWebViewClient {
             String mime = "application/octet-stream";
             for (Map.Entry<String, String> e : resp.getHeaders().entrySet()) {
                 if ("content-type".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
-                    mime = e.getValue().split(";")[0].trim();
+                    mime = sanitizeResponseMime(e.getValue());
                     break;
                 }
             }
 
             Map<String, String> responseHeaders = new HashMap<>();
+            responseHeaders.put("X-Content-Type-Options", "nosniff");
             // Cross-origin fetch() reads need CORS; <img> does not, but it is harmless.
             responseHeaders.put("Access-Control-Allow-Origin", "*");
             // Expose the range headers so cross-origin JS can read Content-Range:
@@ -87,13 +91,18 @@ public class BypassWebViewClient extends BridgeWebViewClient {
             for (Map.Entry<String, String> e : resp.getHeaders().entrySet()) {
                 if (e.getKey() == null || e.getValue() == null) continue;
                 String k = e.getKey();
-                if (k.equalsIgnoreCase("Content-Range")
-                        || k.equalsIgnoreCase("Accept-Ranges")) {
-                    responseHeaders.put(k, e.getValue());
+                if ((k.equalsIgnoreCase("Content-Range")
+                        || k.equalsIgnoreCase("Accept-Ranges"))
+                        && isValidHeaderValue(e.getValue())) {
+                    String canonical = k.equalsIgnoreCase("Content-Range")
+                            ? "Content-Range"
+                            : "Accept-Ranges";
+                    putHeader(responseHeaders, canonical, e.getValue());
                 }
             }
 
-            int status = resp.getStatus() >= 100 ? resp.getStatus() : 200;
+            int rawStatus = resp.getStatus();
+            int status = (rawStatus >= 100 && rawStatus <= 599) ? rawStatus : 502;
             WebResourceResponse out = new WebResourceResponse(
                     mime, null, new ByteArrayInputStream(resp.getBody()));
             out.setStatusCodeAndReasonPhrase(status, reasonPhrase(status));
@@ -131,9 +140,12 @@ public class BypassWebViewClient extends BridgeWebViewClient {
         if (requestHeaders != null) {
             for (Map.Entry<String, String> e : requestHeaders.entrySet()) {
                 String k = e.getKey();
-                if (k == null || e.getValue() == null) continue;
-                if (shouldDropRequestHeader(k)) continue;
-                putHeader(headers, canonicalHeaderName(k), e.getValue());
+                String v = e.getValue();
+                if (k == null || v == null) continue;
+                if (shouldDropRequestHeader(k) || !isValidHeaderName(k) || !isValidHeaderValue(v)) {
+                    continue;
+                }
+                putHeader(headers, canonicalHeaderName(k), v);
             }
         }
         putHeader(headers, "Referer", "https://hitomi.la/");
@@ -141,15 +153,29 @@ public class BypassWebViewClient extends BridgeWebViewClient {
         return headers;
     }
 
+    private static final int MAX_HEADER_NAME_LENGTH = 64;
+    private static final int MAX_HEADER_VALUE_LENGTH = 4096;
+    private static final int MAX_DNS_HOSTNAME_LENGTH = 253;
+    private static final int MAX_DNS_LABEL_LENGTH = 63;
+
     private static final Set<String> DENIED_REQUEST_HEADERS = new HashSet<>(Arrays.asList(
+            "authorization",
+            "proxy-authorization",
             "referer",
             "origin",
             "accept-encoding",
             "cookie",
+            "cookie2",
             "x-forwarded-for",
             "x-forwarded-host",
             "x-forwarded-proto",
             "x-real-ip",
+            "x-client-ip",
+            "x-originating-ip",
+            "x-cluster-client-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "via",
             "forwarded",
             "host",
             "connection",
@@ -167,6 +193,92 @@ public class BypassWebViewClient extends BridgeWebViewClient {
                 || lower.startsWith("x-middleware-")
                 || lower.startsWith("x-invoke-")
                 || lower.startsWith("x-nextjs-");
+    }
+
+    private static boolean isValidHeaderName(String name) {
+        if (name.isEmpty() || name.length() > MAX_HEADER_NAME_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean alphaNum = isAsciiAlphaNum(c);
+            boolean symbol = c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
+                    || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.'
+                    || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+            if (!alphaNum && !symbol) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String sanitizeResponseMime(String rawContentType) {
+        if (rawContentType == null) {
+            return "application/octet-stream";
+        }
+        String candidate = rawContentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+        int slash = candidate.indexOf('/');
+        if (slash <= 0 || slash != candidate.lastIndexOf('/') || slash == candidate.length() - 1) {
+            return "application/octet-stream";
+        }
+        String type = candidate.substring(0, slash);
+        String subtype = candidate.substring(slash + 1);
+        if (!isValidHeaderName(type) || !isValidHeaderName(subtype)) {
+            return "application/octet-stream";
+        }
+        return candidate;
+    }
+
+    private static boolean isValidHeaderValue(String value) {
+        if (value.length() > MAX_HEADER_VALUE_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c < 0x20 && c != '\t') || c >= 0x7f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAsciiAlphaNum(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    private static boolean isValidDnsHostname(String hostname) {
+        if (hostname == null || hostname.isEmpty() || hostname.length() > MAX_DNS_HOSTNAME_LENGTH) {
+            return false;
+        }
+        String[] labels = hostname.split("\\.", -1);
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > MAX_DNS_LABEL_LENGTH) {
+                return false;
+            }
+            if (!isAsciiAlphaNum(label.charAt(0))
+                    || !isAsciiAlphaNum(label.charAt(label.length() - 1))) {
+                return false;
+            }
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                if (!isAsciiAlphaNum(c) && c != '-') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAllowedBypassHost(String host) {
+        if (host.equals("hitomi.la") || host.equals("tagindex.hitomi.la")) {
+            return true;
+        }
+        String suffix = ".gold-usergeneratedcontent.net";
+        if (!host.endsWith(suffix)) {
+            return false;
+        }
+        String sub = host.substring(0, host.length() - suffix.length());
+        return !sub.isEmpty() && isValidDnsHostname(host);
     }
 
     private static String canonicalHeaderName(String key) {
@@ -201,10 +313,31 @@ public class BypassWebViewClient extends BridgeWebViewClient {
         headers.put(key, value);
     }
 
-    private static boolean isBypassHost(String host) {
-        return host.endsWith(".gold-usergeneratedcontent.net")
-                || host.equals("hitomi.la")
-                || host.endsWith(".hitomi.la");
+    static boolean shouldInterceptBypassUrl(String rawUrl, boolean isForMainFrame) {
+        if (isForMainFrame || rawUrl == null || rawUrl.isEmpty()) {
+            return false;
+        }
+        final URI uri;
+        try {
+            uri = new URI(rawUrl);
+        } catch (URISyntaxException e) {
+            return false;
+        }
+        if (uri.isOpaque() || !"https".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+            return false;
+        }
+        int port = uri.getPort();
+        if (port != -1 && port != 443) {
+            return false;
+        }
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        return isAllowedBypassHost(host.toLowerCase(Locale.ROOT));
     }
 
     /** Answer a CORS preflight for a bypass host without touching the network. */
