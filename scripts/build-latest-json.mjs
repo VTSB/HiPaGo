@@ -26,7 +26,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 function parseArgs(argv) {
-  const args = {};
+  const args = Object.create(null);
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (!key.startsWith('--')) continue;
@@ -88,7 +88,10 @@ function classify(sigFile) {
   return null;
 }
 
-const sigFiles = readdirSync(sigDir).filter((f) => f.endsWith('.sig'));
+const sigFiles = readdirSync(sigDir, { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.sig'))
+  .map((entry) => entry.name)
+  .sort((a, b) => a.localeCompare(b));
 if (sigFiles.length === 0) {
   console.error(`No .sig files found in ${sigDir}`);
   process.exit(2);

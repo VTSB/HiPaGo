@@ -72,8 +72,11 @@ export function imageHashCode(hash: string): number {
   return parseInt(hash.slice(-1) + hash.slice(-3, -1), 16);
 }
 
+const SAFE_FILE_EXTENSION = /^[a-z0-9]{1,16}$/;
+
 function fileExtension(name: string): string {
-  return name.split('.').pop()?.toLowerCase() || 'jpg';
+  const candidate = name.split('.').pop()?.toLowerCase() ?? '';
+  return SAFE_FILE_EXTENSION.test(candidate) ? candidate : 'jpg';
 }
 
 /**

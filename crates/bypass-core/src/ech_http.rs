@@ -15,9 +15,10 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 
 const READ_CHUNK_SIZE: usize = 16 * 1024;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 type RustlsTlsStream = TlsStream<TcpStream>;
 
 #[derive(Clone)]
@@ -44,9 +45,10 @@ impl EchHttpClient {
 
         let mut body = Vec::new();
         while let Some(chunk) = response.body.next_chunk().await? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            if chunk.len() > crate::MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
                 return Err(BypassError::HttpError(format!(
-                    "ECH response exceeded {MAX_RESPONSE_BYTES} bytes"
+                    "ECH response exceeded {} bytes",
+                    crate::MAX_RESPONSE_BYTES
                 )));
             }
             body.extend_from_slice(&chunk);
@@ -119,14 +121,27 @@ impl EchHttpClient {
         if let Some(parent) = std::path::Path::new(dest_path).parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp_path = format!("{dest_path}.part");
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let tmp_path = crate::create_unique_part_path(dest_path);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await?;
 
         let result = async {
             let mut total: u64 = 0;
             while let Some(chunk) = response.body.next_chunk().await? {
+                let next_total = total
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| BypassError::HttpError("ECH download size overflowed".into()))?;
+                if next_total > crate::MAX_DOWNLOAD_BYTES {
+                    return Err(BypassError::HttpError(format!(
+                        "ECH download exceeded {} bytes",
+                        crate::MAX_DOWNLOAD_BYTES
+                    )));
+                }
                 file.write_all(&chunk).await?;
-                total += chunk.len() as u64;
+                total = next_total;
             }
             file.flush().await?;
             Ok::<u64, BypassError>(total)
@@ -136,7 +151,10 @@ impl EchHttpClient {
         match result {
             Ok(total) => {
                 drop(file);
-                tokio::fs::rename(&tmp_path, dest_path).await?;
+                if let Err(err) = tokio::fs::rename(&tmp_path, dest_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(BypassError::IoError(err));
+                }
                 Ok(Some(total))
             }
             Err(err) => {
@@ -214,9 +232,9 @@ impl EchHttpClient {
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|e| BypassError::HttpError(format!("Invalid ECH server name {host}: {e}")))?;
         let connector = TlsConnector::from(Arc::new(tls_config));
-        let mut tls = connector
-            .connect(server_name, tcp)
+        let mut tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
+            .map_err(|_| BypassError::HttpError(format!("ECH TLS handshake timed out for {host}")))?
             .map_err(|e| BypassError::HttpError(format!("ECH TLS handshake failed: {e}")))?;
 
         if tls.get_ref().1.ech_status() != EchStatus::Accepted {
@@ -226,10 +244,13 @@ impl EchHttpClient {
         }
 
         let request = build_get_request(parsed, host, port, headers)?;
-        tls.write_all(request.as_bytes()).await?;
-        tls.flush().await?;
-
-        let (status, headers, body_mode, initial_body) = read_http_head(&mut tls).await?;
+        let (status, headers, body_mode, initial_body) = tokio::time::timeout(IO_TIMEOUT, async {
+            tls.write_all(request.as_bytes()).await?;
+            tls.flush().await?;
+            read_http_head(&mut tls).await
+        })
+        .await
+        .map_err(|_| BypassError::HttpError(format!("ECH HTTP response timed out for {host}")))??;
         Ok(EchResponseStream {
             status,
             headers,
@@ -250,16 +271,32 @@ async fn connect_via_doh(
     port: u16,
 ) -> Result<TcpStream, BypassError> {
     let ips = resolver.resolve_all(host).await?;
-    let mut last_err = None;
+    let mut parsed_ips = Vec::with_capacity(ips.len());
+    for ip_str in &ips {
+        let ip = ip_str.parse::<std::net::IpAddr>().map_err(|_| {
+            BypassError::ProxyError(format!("DoH returned invalid IP '{ip_str}' for {host}"))
+        })?;
+        if !crate::is_globally_routable_ip(ip) {
+            return Err(BypassError::ProxyError(format!(
+                "Refusing ECH connection to non-public IP {ip} resolved for {host}"
+            )));
+        }
+        parsed_ips.push(ip);
+    }
 
-    for ip in &ips {
-        match TcpStream::connect(format!("{ip}:{port}")).await {
-            Ok(stream) => {
+    let mut last_err = None;
+    for ip in parsed_ips {
+        let addr = std::net::SocketAddr::new(ip, port);
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
                 stream.set_nodelay(true)?;
                 return Ok(stream);
             }
-            Err(err) => {
-                last_err = Some(format!("{ip}:{port}: {err}"));
+            Ok(Err(err)) => {
+                last_err = Some(format!("{addr}: {err}"));
+            }
+            Err(_) => {
+                last_err = Some(format!("{addr}: connect timed out"));
             }
         }
     }
@@ -287,6 +324,15 @@ fn build_get_request(
             }
         }
     };
+    if path
+        .as_bytes()
+        .iter()
+        .any(|byte| matches!(byte, b'\r' | b'\n') || byte.is_ascii_whitespace())
+    {
+        return Err(BypassError::HttpError(
+            "Request target contains invalid whitespace or line break".into(),
+        ));
+    }
     let host_header = if port == 443 {
         host.to_string()
     } else {
@@ -313,18 +359,48 @@ fn build_get_request(
     Ok(request)
 }
 
+fn is_valid_header_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_invalid_header_value_byte(byte: u8) -> bool {
+    (byte < 0x20 && byte != b'\t') || byte == 0x7f
+}
+
 fn should_skip_header(key: &str, value: &str) -> bool {
-    key.eq_ignore_ascii_case("host")
+    key.is_empty()
+        || key.eq_ignore_ascii_case("host")
         || key.eq_ignore_ascii_case("connection")
         || key.eq_ignore_ascii_case("accept-encoding")
-        || key
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(byte, b'\r' | b'\n'))
+        || key.eq_ignore_ascii_case("content-length")
+        || key.eq_ignore_ascii_case("transfer-encoding")
+        || key.eq_ignore_ascii_case("te")
+        || key.eq_ignore_ascii_case("keep-alive")
+        || key.eq_ignore_ascii_case("proxy-connection")
+        || key.eq_ignore_ascii_case("upgrade")
+        || !key.as_bytes().iter().copied().all(is_valid_header_tchar)
         || value
             .as_bytes()
             .iter()
-            .any(|byte| matches!(byte, b'\r' | b'\n'))
+            .copied()
+            .any(is_invalid_header_value_byte)
 }
 
 async fn read_http_head<R>(
@@ -534,7 +610,9 @@ where
 
     async fn read_more(&mut self) -> Result<bool, BypassError> {
         let mut buf = [0u8; READ_CHUNK_SIZE];
-        let n = self.reader.read(&mut buf).await?;
+        let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read(&mut buf))
+            .await
+            .map_err(|_| BypassError::HttpError("ECH HTTP body read timed out".into()))??;
         if n == 0 {
             return Ok(false);
         }
@@ -581,8 +659,15 @@ where
     }
 
     async fn consume_trailers(&mut self) -> Result<(), BypassError> {
+        let mut total_trailer_bytes: usize = 0;
         loop {
             let line = self.read_crlf_line().await?;
+            total_trailer_bytes = total_trailer_bytes.saturating_add(line.len() + 2);
+            if total_trailer_bytes > MAX_HEADER_BYTES {
+                return Err(BypassError::HttpError(format!(
+                    "ECH chunk trailers exceeded {MAX_HEADER_BYTES} bytes"
+                )));
+            }
             if line.is_empty() {
                 return Ok(());
             }
@@ -657,6 +742,44 @@ mod tests {
         assert!(request.contains("User-Agent: HiPaGo\r\n"));
         assert!(!request.contains("gzip"));
         assert!(!request.contains("Injected"));
+    }
+
+    #[test]
+    fn build_get_request_drops_hop_by_hop_framing_and_malformed_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("Content-Length".to_string(), "42".to_string());
+        headers.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        headers.insert("Proxy-Connection".to_string(), "keep-alive".to_string());
+        headers.insert("Bad:Name".to_string(), "val".to_string());
+        headers.insert("Bad Name".to_string(), "val".to_string());
+        headers.insert("X-Nul".to_string(), "a\0b".to_string());
+        headers.insert("X-Ctl".to_string(), "a\x07b".to_string());
+        headers.insert("X-Safe".to_string(), "ok\tval".to_string());
+        let url = Url::parse("https://hitomi.la/test").unwrap();
+
+        let request = build_get_request(&url, "hitomi.la", 443, Some(&headers)).unwrap();
+
+        assert!(!request.contains("Content-Length"));
+        assert!(!request.contains("Transfer-Encoding"));
+        assert!(!request.contains("Proxy-Connection"));
+        assert!(!request.contains("Bad:Name"));
+        assert!(!request.contains("Bad Name"));
+        assert!(!request.contains("X-Nul"));
+        assert!(!request.contains("X-Ctl"));
+        assert!(request.contains("X-Safe: ok\tval\r\n"));
+    }
+
+    #[tokio::test]
+    async fn rejects_unbounded_chunk_trailers() {
+        let mut payload = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for i in 0..30 {
+            let trailer = format!("X-Trailer-{i}: {}\r\n", "a".repeat(2500));
+            payload.extend_from_slice(trailer.as_bytes());
+        }
+        payload.extend_from_slice(b"\r\n");
+
+        let err = parse_raw_response(payload).await.unwrap_err();
+        assert!(err.to_string().contains("trailers exceeded"));
     }
 
     #[tokio::test]

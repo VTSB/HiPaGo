@@ -413,4 +413,20 @@ describe('galleryImageToFile', () => {
     expect(file.width).toBe(800);
     expect(file.height).toBe(600);
   });
+
+  it('falls back to jpg when gallery file name contains path-traversal extension characters', () => {
+    const file = makeFile({
+      name: 'page.jpg/../../evil',
+      haswebp: 0,
+      hasavif: 0,
+      hasavifsmalltn: 0,
+    });
+    const config = makeConfig({ pathCode: '1700', mDefault: 0 });
+    const imgUrl = getImageUrl(file, config, 'original');
+    const thumbUrl = getThumbnailUrl(file, 'small');
+    expect(imgUrl).toMatch(/\.jpg$/);
+    expect(imgUrl).not.toContain('..');
+    expect(thumbUrl).toMatch(/\.jpg$/);
+    expect(thumbUrl).not.toContain('..');
+  });
 });

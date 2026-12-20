@@ -466,7 +466,7 @@ public class GalleryDownloadWorker extends Worker {
             for (File p : progressFiles) {
                 String name = p.getName();
                 String id = name.substring(0, name.length() - ".json".length());
-                if (!activeIds.contains(id)) {
+                if (!DownloadWorkerPlugin.isValidGalleryId(id) || !activeIds.contains(id)) {
                     //noinspection ResultOfMethodCallIgnored
                     p.delete();
                 }
@@ -521,7 +521,7 @@ public class GalleryDownloadWorker extends Worker {
             int count = Math.min(arr.length(), exts.length);
             for (int i = 0; i < count; i++) {
                 String ext = arr.optString(i, "");
-                exts[i] = ext.isEmpty() ? "webp" : ext;
+                exts[i] = isValidExtension(ext) ? ext : "webp";
             }
             return count;
         } catch (Throwable ignored) {
@@ -548,7 +548,11 @@ public class GalleryDownloadWorker extends Worker {
     static boolean isValidRelPath(String relPath) {
         if (relPath == null || relPath.isEmpty()) return false;
         if (relPath.startsWith("/") || relPath.startsWith("\\")) return false;
-        if (relPath.indexOf('\0') >= 0 || relPath.indexOf('\\') >= 0) return false;
+        if (relPath.indexOf('\\') >= 0) return false;
+        for (int i = 0; i < relPath.length(); i++) {
+            char c = relPath.charAt(i);
+            if (c < 0x20 || c == 0x7f) return false;
+        }
         String[] parts = relPath.split("/", -1);
         for (String part : parts) {
             if (part.isEmpty() || part.equals(".") || part.equals("..")) return false;
@@ -573,16 +577,26 @@ public class GalleryDownloadWorker extends Worker {
     }
 
     private static JSONObject readOrder(File file) {
+        if (file == null || !file.isFile()) {
+            return null;
+        }
         try {
-            byte[] bytes = new byte[(int) file.length()];
+            long length = file.length();
+            if (length <= 0 || length > DownloadWorkerPlugin.MAX_WORK_ORDER_BYTES) {
+                return null;
+            }
+            byte[] bytes = new byte[(int) length];
             try (java.io.FileInputStream fis = new java.io.FileInputStream(file)) {
                 int off = 0;
                 int n;
                 while (off < bytes.length && (n = fis.read(bytes, off, bytes.length - off)) != -1) {
                     off += n;
                 }
+                if (off != bytes.length || fis.read() != -1) {
+                    return null;
+                }
             }
-            return new JSONObject(new String(bytes, "UTF-8"));
+            return new JSONObject(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
         } catch (Throwable t) {
             return null;
         }

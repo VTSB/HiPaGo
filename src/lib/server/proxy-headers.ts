@@ -24,7 +24,21 @@
  *  - Next.js infra headers (x-middleware-*, x-invoke-*): not client intent.
  */
 
+export const PROXY_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; sandbox",
+} as const;
+
+export function applyProxySecurityHeaders(headers: Headers): void {
+  for (const [key, value] of Object.entries(PROXY_SECURITY_HEADERS)) {
+    headers.set(key, value);
+  }
+}
+
 const DENY = new Set<string>([
+  // auth credentials must never leak from the proxy origin to upstream CDNs
+  'authorization',
+  'proxy-authorization',
   // identity — overwritten with spoofed values below
   'referer',
   'origin',

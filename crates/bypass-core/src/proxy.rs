@@ -8,7 +8,9 @@
 
 use crate::doh::DohResolver;
 use crate::BypassError;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -21,10 +23,52 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 const FIRST_SPLIT: usize = 5;
 const FRAGMENT_DELAY_MS: u64 = 200;
 const MAX_FRAGMENTED_HANDSHAKES: usize = 4;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ProxyAuth {
+    username: String,
+    password: String,
+}
+
+fn generate_proxy_auth() -> Result<ProxyAuth, BypassError> {
+    use rustls::crypto::aws_lc_rs;
+    let mut raw = [0u8; 16];
+    aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut raw)
+        .map_err(|_| BypassError::ProxyError("Failed to generate SOCKS5 credentials".into()))?;
+    let mut password = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        password.push_str(&format!("{byte:02x}"));
+    }
+    Ok(ProxyAuth {
+        username: "hipago".to_string(),
+        password,
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+enum TargetHost {
+    Ip(IpAddr),
+    Domain(String),
+}
 
 /// Handle to the running SOCKS5 proxy.
 pub struct ProxyHandle {
     port: u16,
+    username: String,
+    password: String,
     shutdown: Arc<Notify>,
 }
 
@@ -32,6 +76,16 @@ impl ProxyHandle {
     /// Get the port the proxy is listening on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Get the per-instance SOCKS5 username.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Get the per-instance SOCKS5 password.
+    pub fn password(&self) -> &str {
+        &self.password
     }
 
     /// Signal the proxy to shut down.
@@ -42,6 +96,11 @@ impl ProxyHandle {
 
 /// Start the in-process SOCKS5 proxy on a random port.
 pub async fn start_proxy() -> Result<ProxyHandle, BypassError> {
+    let auth = generate_proxy_auth()?;
+    let username = auth.username.clone();
+    let password = auth.password.clone();
+    let auth = Arc::new(auth);
+
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let shutdown = Arc::new(Notify::new());
@@ -58,7 +117,8 @@ pub async fn start_proxy() -> Result<ProxyHandle, BypassError> {
                         Ok((stream, _)) => {
                             let resolver = resolver.clone();
                             let fragment_slots = fragment_slots.clone();
-                            tokio::spawn(handle_client(stream, resolver, fragment_slots));
+                            let auth = Arc::clone(&auth);
+                            tokio::spawn(handle_client(stream, resolver, fragment_slots, auth));
                         }
                         Err(e) => {
                             eprintln!("[bypass-proxy] accept error: {e}");
@@ -72,7 +132,12 @@ pub async fn start_proxy() -> Result<ProxyHandle, BypassError> {
         }
     });
 
-    Ok(ProxyHandle { port, shutdown })
+    Ok(ProxyHandle {
+        port,
+        username,
+        password,
+        shutdown,
+    })
 }
 
 /// Handle a single SOCKS5 client connection.
@@ -80,20 +145,18 @@ async fn handle_client(
     mut client: TcpStream,
     resolver: DohResolver,
     fragment_slots: Arc<Semaphore>,
+    auth: Arc<ProxyAuth>,
 ) {
-    if let Err(e) = handle_client_inner(&mut client, &resolver, fragment_slots).await {
+    if let Err(e) = handle_client_inner(&mut client, &resolver, fragment_slots, &auth).await {
         eprintln!("[bypass-proxy] connection error: {e}");
     }
 }
 
-async fn handle_client_inner(
+async fn read_authenticated_connect_target(
     client: &mut TcpStream,
-    resolver: &DohResolver,
-    fragment_slots: Arc<Semaphore>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // --- SOCKS5 Handshake ---
-
-    // Read version + nmethods
+    auth: &ProxyAuth,
+) -> Result<(TargetHost, u16), Box<dyn std::error::Error + Send + Sync>> {
+    // --- SOCKS5 Greeting ---
     let mut buf = [0u8; 2];
     client.read_exact(&mut buf).await?;
 
@@ -105,8 +168,36 @@ async fn handle_client_inner(
     let mut methods = vec![0u8; nmethods];
     client.read_exact(&mut methods).await?;
 
-    // Reply: no authentication required
-    client.write_all(&[0x05, 0x00]).await?;
+    // Require RFC 1929 username/password authentication (0x02) so other local
+    // processes cannot use this loopback SOCKS5 listener unauthenticated.
+    if !methods.contains(&0x02) {
+        client.write_all(&[0x05, 0xFF]).await?;
+        return Err("SOCKS5 username/password authentication required".into());
+    }
+    client.write_all(&[0x05, 0x02]).await?;
+
+    // --- RFC 1929 Subnegotiation ---
+    let mut auth_head = [0u8; 2];
+    client.read_exact(&mut auth_head).await?;
+    let auth_ver = auth_head[0];
+    let ulen = auth_head[1] as usize;
+    let mut uname = vec![0u8; ulen];
+    client.read_exact(&mut uname).await?;
+
+    let mut plen_buf = [0u8; 1];
+    client.read_exact(&mut plen_buf).await?;
+    let plen = plen_buf[0] as usize;
+    let mut passwd = vec![0u8; plen];
+    client.read_exact(&mut passwd).await?;
+
+    let valid_auth = auth_ver == 0x01
+        && constant_time_eq(&uname, auth.username.as_bytes())
+        && constant_time_eq(&passwd, auth.password.as_bytes());
+    if !valid_auth {
+        client.write_all(&[0x01, 0x01]).await?;
+        return Err("SOCKS5 authentication failed".into());
+    }
+    client.write_all(&[0x01, 0x00]).await?;
 
     // --- SOCKS5 Connect Request ---
     // +----+-----+-------+------+----------+----------+
@@ -117,7 +208,6 @@ async fn handle_client_inner(
 
     if header[0] != 0x05 || header[1] != 0x01 {
         // Only CONNECT (0x01) is supported
-        // Send general failure reply
         client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
@@ -125,21 +215,18 @@ async fn handle_client_inner(
     }
 
     let atyp = header[3];
-    let hostname: String;
-    let port: u16;
-
     match atyp {
         0x01 => {
-            // IPv4
             let mut addr = [0u8; 4];
             client.read_exact(&mut addr).await?;
             let mut port_buf = [0u8; 2];
             client.read_exact(&mut port_buf).await?;
-            port = u16::from_be_bytes(port_buf);
-            hostname = format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
+            Ok((
+                TargetHost::Ip(IpAddr::V4(Ipv4Addr::from(addr))),
+                u16::from_be_bytes(port_buf),
+            ))
         }
         0x03 => {
-            // Domain name
             let mut len_buf = [0u8; 1];
             client.read_exact(&mut len_buf).await?;
             let domain_len = len_buf[0] as usize;
@@ -147,41 +234,79 @@ async fn handle_client_inner(
             client.read_exact(&mut domain).await?;
             let mut port_buf = [0u8; 2];
             client.read_exact(&mut port_buf).await?;
-            port = u16::from_be_bytes(port_buf);
-            hostname = String::from_utf8(domain)?;
+            let hostname = String::from_utf8(domain)?;
+            Ok((TargetHost::Domain(hostname), u16::from_be_bytes(port_buf)))
         }
         0x04 => {
-            // IPv6
             let mut addr = [0u8; 16];
             client.read_exact(&mut addr).await?;
             let mut port_buf = [0u8; 2];
             client.read_exact(&mut port_buf).await?;
-            port = u16::from_be_bytes(port_buf);
-            // Format IPv6
-            let segments: Vec<String> = (0..8)
-                .map(|i| format!("{:x}", u16::from_be_bytes([addr[i * 2], addr[i * 2 + 1]])))
-                .collect();
-            hostname = segments.join(":");
+            Ok((
+                TargetHost::Ip(IpAddr::V6(Ipv6Addr::from(addr))),
+                u16::from_be_bytes(port_buf),
+            ))
         }
         _ => {
             client
                 .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            return Err(format!("Unsupported address type: {atyp}").into());
+            Err(format!("Unsupported address type: {atyp}").into())
         }
     }
+}
 
-    // --- Resolve DNS via DoH ---
-    let resolved_ips = if atyp == 0x03 {
-        // Domain name — resolve via DoH
-        resolver
-            .resolve_all(&hostname)
-            .await
-            .map_err(|e| format!("DoH resolution failed for {hostname}: {e}"))?
-    } else {
-        // Already an IP
-        vec![hostname.clone()]
+async fn handle_client_inner(
+    client: &mut TcpStream,
+    resolver: &DohResolver,
+    fragment_slots: Arc<Semaphore>,
+    auth: &ProxyAuth,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (target_host, port) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_authenticated_connect_target(client, auth),
+    )
+    .await
+    .map_err(|_| "SOCKS5 handshake timed out")??;
+
+    // --- Resolve DNS via DoH and enforce globally routable IP policy ---
+    let (target_label, resolved_ips) = match target_host {
+        TargetHost::Ip(ip) => (ip.to_string(), vec![ip]),
+        TargetHost::Domain(hostname) => {
+            let normalized = crate::doh::normalize_hostname(&hostname);
+            if !crate::is_valid_dns_hostname(&normalized) {
+                client
+                    .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await?;
+                return Err(format!("Invalid SOCKS5 hostname: {hostname}").into());
+            }
+            let ip_strings = resolver
+                .resolve_all(&normalized)
+                .await
+                .map_err(|e| format!("DoH resolution failed for {normalized}: {e}"))?;
+            let mut ips = Vec::with_capacity(ip_strings.len());
+            for ip_str in ip_strings {
+                let ip = ip_str
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("DoH returned invalid IP '{ip_str}' for {normalized}"))?;
+                ips.push(ip);
+            }
+            (normalized, ips)
+        }
     };
+
+    for ip in &resolved_ips {
+        if !crate::is_globally_routable_ip(*ip) {
+            // 0x02 = connection not allowed by ruleset
+            client
+                .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            return Err(format!(
+                "Refusing SOCKS5 connection to non-public IP {ip} for {target_label}"
+            )
+            .into());
+        }
+    }
 
     // Gate fragmented TLS handshakes before opening the upstream socket. Waiting
     // here holds only the local SOCKS connection, not a target TCP socket plus
@@ -198,13 +323,17 @@ async fn handle_client_inner(
     let mut last_connect_error = None;
     let mut target = None;
     for resolved_ip in &resolved_ips {
-        match TcpStream::connect(format!("{resolved_ip}:{port}")).await {
-            Ok(stream) => {
+        let addr = SocketAddr::new(*resolved_ip, port);
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
                 target = Some(stream);
                 break;
             }
-            Err(e) => {
-                last_connect_error = Some(format!("{resolved_ip}:{port}: {e}"));
+            Ok(Err(e)) => {
+                last_connect_error = Some(format!("{addr}: {e}"));
+            }
+            Err(_) => {
+                last_connect_error = Some(format!("{addr}: connect timed out"));
             }
         }
     }
@@ -216,8 +345,7 @@ async fn handle_client_inner(
                 .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
             return Err(format!(
-                "Failed to connect to {hostname}:{port} via DoH IPs [{}]: {}",
-                resolved_ips.join(", "),
+                "Failed to connect to {target_label}:{port}: {}",
                 last_connect_error.unwrap_or_else(|| "no addresses attempted".into())
             )
             .into());

@@ -35,6 +35,8 @@ describe('/api/tags/fetch — 429 / Retry-After', () => {
     const res = await GET(req('allartists-a.html'));
 
     expect(res.status).toBe(200);
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox");
     expect(await res.text()).toBe('<html>ok</html>');
     expect(mockBypassFetch).toHaveBeenCalledWith(
       'https://hitomi.la/allartists-a.html',
@@ -46,9 +48,17 @@ describe('/api/tags/fetch — 429 / Retry-After', () => {
     );
   });
 
-  it('rejects an invalid url parameter with 400', async () => {
-    const res = await GET(req('../etc/passwd'));
-    expect(res.status).toBe(400);
+  it('rejects invalid url parameters with 400', async () => {
+    for (const bad of [
+      '../etc/passwd',
+      'allartists-a.html?evil=1',
+      'allartists-a.html#frag',
+      'foo%2fbar.html',
+      'user@allartists-a.html',
+    ]) {
+      const res = await GET(req(bad));
+      expect(res.status).toBe(400);
+    }
     expect(mockBypassFetch).not.toHaveBeenCalled();
   });
 });

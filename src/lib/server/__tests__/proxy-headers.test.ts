@@ -115,4 +115,17 @@ describe('buildProxyUpstreamHeaders', () => {
     expect(out['Origin']).toBe('https://hitomi.la');
     expect(out['range']).toBe('bytes=5-6');
   });
+
+  it('drops Authorization and Proxy-Authorization case-insensitively', () => {
+    const out = buildProxyUpstreamHeaders(
+      new Headers({
+        Authorization: 'Bearer topsecret',
+        'Proxy-Authorization': 'Basic dXNlcjpwYXNz',
+        Range: 'bytes=0-3',
+      }),
+    );
+    expect('authorization' in out).toBe(false);
+    expect('proxy-authorization' in out).toBe(false);
+    expect(out['range']).toBe('bytes=0-3');
+  });
 });

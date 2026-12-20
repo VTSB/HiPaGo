@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bypassFetch } from '@/lib/server/bypass-fetch';
-import { buildProxyUpstreamHeaders } from '@/lib/server/proxy-headers';
+import {
+  applyProxySecurityHeaders,
+  buildProxyUpstreamHeaders,
+} from '@/lib/server/proxy-headers';
+import {
+  MAX_BYPASS_RESPONSE_BYTES,
+  readBoundedArrayBuffer,
+} from '@/lib/server/response-bounds';
 
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 export async function GET(
   request: NextRequest,
@@ -25,10 +33,18 @@ export async function GET(
   const headers = buildProxyUpstreamHeaders(request.headers);
 
   try {
-    const response = await bypassFetch(targetUrl, { headers, signal: AbortSignal.timeout(15000) });
+    const response = await bypassFetch(targetUrl, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+      maxBytes: MAX_BYPASS_RESPONSE_BYTES,
+    });
 
-    // Read full body to avoid Content-Length mismatch from gzip decompression
-    const body = await response.arrayBuffer();
+    const isNullBody = NULL_BODY_STATUSES.has(response.status);
+    // Read full body with an upper byte cap to avoid Content-Length mismatch
+    // from gzip decompression and prevent OOM from oversized upstream responses.
+    const body = isNullBody
+      ? null
+      : await readBoundedArrayBuffer(response, MAX_BYPASS_RESPONSE_BYTES);
 
     const responseHeaders = new Headers();
     const contentType = response.headers.get('Content-Type');
@@ -37,9 +53,12 @@ export async function GET(
     const contentRange = response.headers.get('Content-Range');
     if (contentRange) responseHeaders.set('Content-Range', contentRange);
 
-    responseHeaders.set('Content-Length', String(body.byteLength));
+    if (body !== null) {
+      responseHeaders.set('Content-Length', String(body.byteLength));
+    }
     responseHeaders.set('Access-Control-Allow-Origin', '*');
     responseHeaders.set('Cache-Control', 'public, max-age=3600');
+    applyProxySecurityHeaders(responseHeaders);
 
     return new NextResponse(body, {
       status: response.status,

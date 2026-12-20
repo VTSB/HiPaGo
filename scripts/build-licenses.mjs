@@ -29,15 +29,24 @@ function normalizeRepoUrl(repo) {
   if (!url) return undefined;
   // Strip git-flavored prefixes / suffixes that aren't web-resolvable.
   url = url.replace(/^git\+/, '').replace(/^git:\/\//, 'https://').replace(/\.git$/, '');
+  const sshScp = url.match(/^git@([^:]+):(.+)$/);
+  if (sshScp) url = `https://${sshScp[1]}/${sshScp[2]}`;
+  const sshUrl = url.match(/^ssh:\/\/(?:[^@]+@)?([^/]+)\/(.+)$/);
+  if (sshUrl) url = `https://${sshUrl[1]}/${sshUrl[2]}`;
   // `github:owner/repo` shorthand
   const ghShort = url.match(/^github:([^/]+)\/([^/]+)$/);
-  if (ghShort) return `https://github.com/${ghShort[1]}/${ghShort[2]}`;
+  if (ghShort) url = `https://github.com/${ghShort[1]}/${ghShort[2]}`;
   // Bare `owner/repo` (npm's package.json shorthand for github)
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(url)) return `https://github.com/${url}`;
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(url)) url = `https://github.com/${url}`;
   // `gitlab:owner/repo` / `bitbucket:owner/repo`
   const otherShort = url.match(/^(gitlab|bitbucket):([^/]+)\/([^/]+)$/);
-  if (otherShort) return `https://${otherShort[1]}.com/${otherShort[2]}/${otherShort[3]}`;
-  return url;
+  if (otherShort) url = `https://${otherShort[1]}.com/${otherShort[2]}/${otherShort[3]}`;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function readJsonSafe(p) {
@@ -80,7 +89,7 @@ function collectNpm() {
         name: pkg.name,
         version: pkg.version,
         license,
-        repository: normalizeRepoUrl(pkg.repository) || pkg.homepage,
+        repository: normalizeRepoUrl(pkg.repository) || normalizeRepoUrl(pkg.homepage),
       });
     }
 
@@ -152,7 +161,7 @@ function collectCargo() {
         name: p.name,
         version: p.version,
         license: p.license || 'UNKNOWN',
-        repository: p.repository || p.homepage,
+        repository: normalizeRepoUrl(p.repository) || normalizeRepoUrl(p.homepage),
       });
     }
     return Array.from(out.values()).sort((a, b) => a.name.localeCompare(b.name));

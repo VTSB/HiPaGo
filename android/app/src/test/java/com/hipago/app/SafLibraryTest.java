@@ -23,6 +23,14 @@ public class SafLibraryTest {
         assertSecurityException("", "path is required");
         assertSecurityException("/HiPaGo/x.webp", "path traversal");
         assertSecurityException("HiPaGo/../x.webp", "path traversal");
+        assertSecurityException("HiPaGo/./x.webp", "path traversal");
+        assertSecurityException("HiPaGo//x.webp", "path traversal");
+        assertSecurityException("HiPaGo/x.webp/", "path traversal");
+        assertSecurityException("HiPaGo\\x.webp", "path traversal");
+        assertSecurityException("HiPaGo/\0x.webp", "path traversal");
+        assertSecurityException("HiPaGo/\nx.webp", "path traversal");
+        assertSecurityException("HiPaGo/\rx.webp", "path traversal");
+        assertSecurityException("HiPaGo/\u007fx.webp", "path traversal");
         assertSecurityException("../x.webp", "path traversal");
     }
 

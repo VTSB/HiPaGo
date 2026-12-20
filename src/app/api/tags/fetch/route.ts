@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bypassFetch } from '@/lib/server/bypass-fetch';
+import { PROXY_SECURITY_HEADERS } from '@/lib/server/proxy-headers';
 
 export const runtime = 'nodejs';
 
@@ -7,8 +8,8 @@ export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;
   const url = searchParams.get('url');
 
-  // Only allow simple filenames — no path traversal, no slashes, no protocol
-  if (!url || /[\/\\:]|\.\./.test(url) || !url.endsWith('.html')) {
+  // Only allow simple filenames — no path traversal, slashes, queries, or protocol
+  if (!url || url.includes('..') || !/^[A-Za-z0-9._-]+\.html$/.test(url)) {
     return NextResponse.json({ error: 'invalid url parameter' }, { status: 400 });
   }
 
@@ -33,7 +34,7 @@ export async function GET(request: NextRequest) {
 
       if (!resp.ok) {
         const body = await resp.text().catch(() => '');
-        console.error(`[tags/fetch] upstream returned ${resp.status}:`, body);
+        console.error(`[tags/fetch] upstream returned ${resp.status}:`, body.slice(0, 256));
         if (resp.status >= 500 && attempt < MAX_RETRIES) {
           lastErr = new Error(`upstream ${resp.status}`);
           continue;
@@ -52,6 +53,7 @@ export async function GET(request: NextRequest) {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'Access-Control-Allow-Origin': '*',
+          ...PROXY_SECURITY_HEADERS,
         },
       });
     } catch (err) {

@@ -141,16 +141,22 @@ public class SafLibrary {
     // Path resolution helpers (relative path under the tree → DocumentFile)
     // -----------------------------------------------------------------------
 
-    /** Reject absolute paths and ".." traversal in a relative path. */
+    /** Reject absolute paths, backslashes, control chars, and traversal segments. */
     private static void assertSafe(String relPath) {
         if (relPath == null || relPath.isEmpty()) {
             throw new SecurityException("path is required");
         }
-        if (relPath.startsWith("/")) {
+        if (relPath.startsWith("/") || relPath.indexOf('\\') >= 0) {
             throw new SecurityException("path traversal");
         }
-        for (String segment : relPath.split("/")) {
-            if (segment.equals("..")) {
+        for (int i = 0; i < relPath.length(); i++) {
+            char c = relPath.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                throw new SecurityException("path traversal");
+            }
+        }
+        for (String segment : relPath.split("/", -1)) {
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
                 throw new SecurityException("path traversal");
             }
         }
@@ -281,6 +287,8 @@ public class SafLibrary {
         }
     }
 
+    static final int MAX_READ_BYTES = 64 * 1024 * 1024;
+
     /** Read all bytes of a relative file path, or null when missing. */
     public byte[] readBytes(String relPath) throws Exception {
         if (rootDir() == null) throw new Exception("NO_TREE");
@@ -291,8 +299,15 @@ public class SafLibrary {
              java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
             if (is == null) throw new Exception("openInputStream returned null");
             byte[] buf = new byte[65536];
+            int total = 0;
             int n;
-            while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+            while ((n = is.read(buf)) != -1) {
+                if (n > MAX_READ_BYTES - total) {
+                    throw new java.io.IOException("SAF file exceeded maximum read size");
+                }
+                bos.write(buf, 0, n);
+                total += n;
+            }
             return bos.toByteArray();
         }
     }
